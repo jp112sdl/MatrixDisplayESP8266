@@ -1,239 +1,323 @@
+/*
+   MatrixDisplayESP8266
+   Laufschrift-Anzeige (MAX7219 Dot-Matrix) für Wemos D1 mini
+
+   Benötigte Bibliotheken:
+     - MD_Parola / MD_MAX72XX (MajicDesigns)
+     - ArduinoJson (Version 6 oder 7)
+   ESP8266 Arduino Core >= 3.0
+*/
+
+#include "Config.h"
 #include <MD_Parola.h>
 #include <MD_MAX72xx.h>
-#include <TimeLib.h>
-#include <WiFiUdp.h>
+#include <SPI.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
-#include <ArduinoJson.h>
-#include <FS.h>
-#include "WM.h"
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include <WiFiUdp.h>
+#include <LittleFS.h>
 #include <ArduinoOTA.h>
+#include <time.h>
+#include "WM.h"
 
-char refreshSeconds[10] = "60";
-char scrollPause[10] = "5";
-char url[255] = "";
-char scrollSpeed[10] = "25";
+SysConfig config;
 
-textEffect_t scrollEffectIn  = PA_SCROLL_LEFT;
-textEffect_t scrollEffectOut = PA_SCROLL_UP;
-textPosition_t scrollAlign   = PA_CENTER;
-
-String configFilename     = "sysconf.json";
-
-//fixe Display
-/*  HARDWARE_TYPE:
-    PAROLA_HW,    ///< Use the Parola style hardware modules.
-    GENERIC_HW,   ///< Use 'generic' style hardware modules commonly available.
-    ICSTATION_HW, ///< Use ICStation style hardware module.
-    FC16_HW       ///< Use FC-16 style hardware module.
-*/
-#define HARDWARE_TYPE MD_MAX72XX::FC16_HW
-#define MAX_DEVICES   8
-#define CLK_PIN       D5
-#define DATA_PIN      D7
-#define CS_PIN        D8
 MD_Parola P = MD_Parola(HARDWARE_TYPE, DATA_PIN, CLK_PIN, CS_PIN, MAX_DEVICES);
-//MD_Parola P = MD_Parola(CS_PIN, MAX_DEVICES);
-uint8_t degC[] = {5, 6 , 15 , 9 , 15 , 6 };
-uint8_t line[] = {4,  0, 8, 8, 8 };
-uint8_t plus[] = {5, 8, 8, 62, 8, 8};
-uint8_t block[] =  {3, 255, 255, 255};
+
+const textEffect_t   scrollEffectIn  = PA_SCROLL_LEFT;
+const textEffect_t   scrollEffectOut = PA_SCROLL_UP;
+const textPosition_t scrollAlign     = PA_CENTER;
+
+uint8_t degC[]  = {5, 6, 15, 9, 15, 6};
+uint8_t line[]  = {4, 0, 8, 8, 8};
+uint8_t block[] = {3, 255, 255, 255};
 uint8_t heart[] = {5, 28, 62, 124, 62, 28};
 
-char curMessage[75];
+char     curMessage[MAX_MESSAGE_LEN];
+String   valueArray[MAX_VALUES];
+uint8_t  valueCount   = 0;
+int      displayIndex = -1;   // Automatik: Index des aktuell angezeigten Wertes, valueCount = Uhrzeit
+uint8_t  modeCnt      = 0;    // 0 = Automatik, 1..valueCount = fester Wert, valueCount+1 = Uhrzeit
 
-int loopCount = 0;
-int cnt = 0;
-long lastMillis = 0;
-String valueArray[20];
-int valueCount = 0;
-int intensity = 0;
-int modeCnt = 0;
-byte timeSetTryCount = 0;
+unsigned long lastFetchMillis = 0;
+bool          fetchRequested  = true;
+String        lastFetchResult = "";
 
-//WifiManager - don't touch
-#define IPSIZE              16
-bool shouldSaveConfig        = false;
-bool wifiManagerDebugOutput  = true;
-char ip[15]      = "0.0.0.0";
-char netmask[15] = "0.0.0.0";
-char gw[15]      = "0.0.0.0";
-bool startWifiManager = false;
+bool startWifiManager = false;   // wird von WifiManager.ino verwendet
+bool shouldSaveConfig = false;
+bool wifiManagerDebugOutput = true;
 
-const int NTP_PACKET_SIZE = 48;
-byte packetBuffer[ NTP_PACKET_SIZE];
-unsigned int localNTPport = 2390;
-const char* ntpServerName = "ptbtime2.ptb.de";
-WiFiUDP NTPudp;
+WiFiUDP          CNTRLudp;
+ESP8266WebServer server(HTTP_PORT);
+String           hostName;
 
-int localCNTRLport = 6610;
-char incomingPacket[255];
-WiFiUDP CNTRLudp;
+// Tasten
+struct Button {
+  uint8_t       pin;
+  bool          pressed;
+  unsigned long lastChange;
+};
+Button key1 = {KEY1_PIN, false, 0};
+Button key2 = {KEY2_PIN, false, 0};
 
-#define key1 D1
-#define key2 D2
-bool key1last = false;
-bool key2last = false;
+// ---------------------------------------------------------------------------
 
 void setup() {
   Serial.begin(115200);
-  pinMode(key1, INPUT_PULLUP);
-  pinMode(key2, INPUT_PULLUP);
+  Serial.println();
+  Serial.println(F("MatrixDisplayESP8266 v" FW_VERSION));
+
+  pinMode(KEY1_PIN, INPUT_PULLUP);
+  pinMode(KEY2_PIN, INPUT_PULLUP);
+
   P.begin();
-  P.setIntensity(intensity);
+  P.setIntensity(0);
   P.displayClear();
   P.displaySuspend(false);
   P.addChar('$', degC);
   P.addChar('-', line);
   P.addChar('_', block);
   P.addChar('?', heart);
-  P.displayText("Starte...", PA_LEFT, 25, 10, PA_PRINT, PA_PRINT);
-  P.displayAnimate();
+  showStatic("Starte...");
 
-  if (digitalRead(key1) == LOW || digitalRead(key2) == LOW) {
+  if (digitalRead(KEY1_PIN) == LOW || digitalRead(KEY2_PIN) == LOW) {
     startWifiManager = true;
   }
 
-  if (!SPIFFS.begin()) {
-    Serial.println("Failed to mount file system");
+  if (!initFileSystem()) {
+    Serial.println(F("Failed to mount file system"));
+  }
+  if (!loadSysConfig()) {
+    Serial.println(F("Failed to load config"));
+    startWifiManager = true;
   } else {
-    if (!loadSysConfig()) {
-      Serial.println("Failed to load config");
-      startWifiManager = true;
-    } else {
-      Serial.println("Config loaded");
-    }
+    Serial.println(F("Config loaded"));
+  }
+  if (consumePortalFlag()) {
+    Serial.println(F("Config portal requested via web interface"));
+    startWifiManager = true;
   }
 
-  //Nachdem die Config geladen wurde...
-  P.setIntensity(intensity);
+  hostName = "DotMatrix-" + String(ESP.getChipId(), HEX);
+  hostName.toUpperCase();
 
-  if (doWifiConnect() == true) {
-    NTPudp.begin(localNTPport);
-    CNTRLudp.begin(localCNTRLport);
-    setSyncProvider(getNtpTime);
-    setSyncInterval(3600);
-    while (timeStatus() == timeNotSet) {
-      Serial.println("Waiting for Time set");
-      delay(1500);
-      timeSetTryCount++;
-      if (timeSetTryCount > 4) {
-        P.displayText("NTP FAILURE", PA_LEFT, 25, 10, PA_PRINT, PA_PRINT);
-        P.displayAnimate();
-        delay(2000);
-        ESP.restart();
-      }
-    }
-    P.displayText(curMessage, scrollAlign, String(scrollSpeed).toInt(), String(scrollPause).toInt() * 1000, scrollEffectIn, scrollEffectOut);
-    startOTAhandling();
+  initBrightness();
+
+  if (!doWifiConnect()) {
+    Serial.println(F("WiFi connect failed, restarting"));
+    delay(1000);
+    ESP.restart();
   }
-  else ESP.restart();
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
+
+  Serial.print(F("IP: "));
+  Serial.println(WiFi.localIP());
+
+  CNTRLudp.begin(UDP_CONTROL_PORT);
+  initTime();
+  startOTAhandling();     // startet auch mDNS
+  setupWebServer();
+  MDNS.addService("http", "tcp", HTTP_PORT);
+
+  showStatic(WiFi.localIP().toString().c_str());
+  delay(2000);
+
+  waitForTime(10000);
+
+  P.displayClear();
+  strlcpy(curMessage, "", sizeof(curMessage));
+  P.displayText(curMessage, scrollAlign, config.scrollSpeed, config.scrollPause * 1000UL, scrollEffectIn, scrollEffectOut);
 }
 
 void loop() {
   ArduinoOTA.handle();
-  if (digitalRead(key1) == LOW ) {
-    if (!key1last) {
-      key1last = true;
-      intensity = intensity + 2;
-      if (intensity > 14) intensity = 0;
-      P.setIntensity(intensity);
-      Serial.println("Set intensity to " + String(intensity));
-      if (!saveSysConfig()) {
-        Serial.println("Failed to save config");
-      } else {
-        Serial.println("Config saved");
-      }
-      delay(50);
-    }
-  } else {
-    key1last = false;
-  }
+  MDNS.update();
+  handleWebServer();
 
-  if (digitalRead(key2) == LOW ) {
-    if (!key2last) {
-      key2last = true;
-      modeCnt++;
-      if (modeCnt > valueCount + 1) modeCnt = 0;
-      Serial.println("Mode: " + String(modeCnt));
-      delay(50);
-    }
-  } else {
-    key2last = false;
-  }
+  handleButtons();
+  handleBrightness();
+  checkWifi();
 
   String udpMessage = handleUDP();
+  if (udpMessage == "update") fetchRequested = true;
 
-  if (((millis() - lastMillis > String(refreshSeconds).toInt() * 1000) || lastMillis == 0 || udpMessage == "update") && String(url) != "") {
-    Serial.println("Fetching data from URL...");
-    String valueString = loadDataFromURL();
-    char buf[valueString.length() + 1];
-    valueString.toCharArray(buf, sizeof(buf));
-    char *p = buf;
-    char *str;
-    valueCount = 0;
-    while ((str = strtok_r(p, ";", &p)) != NULL) {
-      valueArray[valueCount] = str;
-      valueCount++;
-    }
-    lastMillis = millis();
+  if (config.url[0] != '\0' &&
+      (fetchRequested || millis() - lastFetchMillis > config.refreshSeconds * 1000UL)) {
+    fetchRequested = false;
+    fetchValues();
+    lastFetchMillis = millis();
   }
 
+  updateDisplay();
+}
+
+// ---------------------------------------------------------------------------
+// Anzeige
+// ---------------------------------------------------------------------------
+
+void showStatic(const char* text) {
+  static char buf[MAX_MESSAGE_LEN];
+  strlcpy(buf, text, sizeof(buf));
+  P.displayText(buf, PA_LEFT, 25, 10, PA_PRINT, PA_PRINT);
+  P.displayAnimate();
+}
+
+void updateDisplay() {
   if (modeCnt == 0) {
-    if (P.displayAnimate())
-    {
-      loopCount++;
-      if (loopCount > valueCount || valueCount == 0) {
-        String Zeit = calcTime(now());
-        Zeit.toCharArray(curMessage, 10);
-        loopCount = -1;
+    if (P.displayAnimate()) {
+      // Reihenfolge: Wert 1 .. Wert n, Uhrzeit, Wert 1 ...
+      displayIndex++;
+      if (displayIndex > valueCount) displayIndex = 0;
+      if (displayIndex < valueCount) {
+        strlcpy(curMessage, valueArray[displayIndex].c_str(), sizeof(curMessage));
       } else {
-        String currentValue = valueArray[loopCount];
-        currentValue.toCharArray(curMessage, currentValue.length() + 1);
+        strlcpy(curMessage, currentTimeString().c_str(), sizeof(curMessage));
       }
       P.displayReset();
-      P.displayText(curMessage, scrollAlign, String(scrollSpeed).toInt(), String(scrollPause).toInt() * 1000, scrollEffectIn, scrollEffectOut);
+      P.displayText(curMessage, scrollAlign, config.scrollSpeed, config.scrollPause * 1000UL, scrollEffectIn, scrollEffectOut);
     }
   } else {
-    if (valueCount > 0) {
-      String currentValue = valueArray[modeCnt - 1];
-      currentValue.toCharArray(curMessage, currentValue.length() + 1);
+    if (modeCnt <= valueCount) {
+      strlcpy(curMessage, valueArray[modeCnt - 1].c_str(), sizeof(curMessage));
+    } else {
+      strlcpy(curMessage, currentTimeString().c_str(), sizeof(curMessage));
     }
-    if (modeCnt > valueCount) {
-      String Zeit = calcTime(now());
-      Zeit.toCharArray(curMessage, 10);
-    }
-
-    P.displayText(curMessage, PA_CENTER, String(scrollSpeed).toInt(), 10, PA_PRINT, PA_PRINT);
+    P.displayText(curMessage, PA_CENTER, config.scrollSpeed, 10, PA_PRINT, PA_PRINT);
     P.displayAnimate();
   }
 }
 
-String loadDataFromURL() {
-  if (WiFi.status() == WL_CONNECTED) {
-    HTTPClient http;
-    http.setTimeout(3000);
-    Serial.println("getState url: " + String(url));
-    http.begin(url);
-    int httpCode = http.GET();
-    String payload = "error";
-    if (httpCode > 0) {
-      payload = http.getString();
-    }
-    if (httpCode != 200) {
-      Serial.println("HTTP " + String(url) + " fail");
-      payload = " HTTP ERROR ";
-    }
-    http.end();
-
-    if (payload.indexOf("</ret>") > 0) {
-      payload = payload.substring(payload.indexOf("<ret>"));
-      payload = payload.substring(5, payload.indexOf("</ret>"));
-    } else {
-      payload = payload.substring(1, payload.length() - 1);
-    }
-    Serial.println("getState payload = " + payload);
-    return payload;
-  } else ESP.restart();
+void nextDisplayMode() {
+  modeCnt++;
+  if (modeCnt > valueCount + 1) modeCnt = 0;
+  if (modeCnt == 0) {
+    displayIndex = -1;
+    P.displayClear();
+    P.displayReset();
+  }
+  Serial.printf("Mode: %u\n", modeCnt);
 }
 
+// ---------------------------------------------------------------------------
+// Tasten
+// ---------------------------------------------------------------------------
+
+bool buttonPressed(Button& b) {
+  bool down = digitalRead(b.pin) == LOW;
+  if (down != b.pressed && millis() - b.lastChange > 50) {
+    b.pressed    = down;
+    b.lastChange = millis();
+    return down;   // nur die fallende Flanke meldet einen Tastendruck
+  }
+  return false;
+}
+
+void handleButtons() {
+  if (buttonPressed(key1)) {
+    if (config.brightnessMode == BRIGHTNESS_MANUAL) {
+      uint8_t i = config.intensity + 2;
+      if (i > 14) i = 0;
+      setManualIntensity(i, true);
+    } else {
+      Serial.println(F("Key1 ignored: brightness mode is AUTO"));
+    }
+  }
+  if (buttonPressed(key2)) {
+    nextDisplayMode();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Daten holen
+// ---------------------------------------------------------------------------
+
+void fetchValues() {
+  Serial.println(F("Fetching data from URL..."));
+  String valueString = loadDataFromURL();
+  lastFetchResult = valueString;
+
+  valueCount = 0;
+  int start = 0;
+  while (valueCount < MAX_VALUES && start <= (int)valueString.length()) {
+    int sep = valueString.indexOf(';', start);
+    if (sep < 0) sep = valueString.length();
+    String part = valueString.substring(start, sep);
+    if (part.length() > 0) {
+      valueArray[valueCount++] = part;
+    }
+    start = sep + 1;
+  }
+  if (modeCnt > valueCount + 1) modeCnt = 0;
+}
+
+String loadDataFromURL() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return " WLAN ERROR ";
+  }
+
+  String urlStr = String(config.url);
+
+  WiFiClient client;
+
+  HTTPClient http;
+  http.setTimeout(3000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+  Serial.println("getState url: " + urlStr);
+  if (!http.begin(client, urlStr)) {
+    return " URL ERROR ";
+  }
+
+  int httpCode = http.GET();
+  String payload;
+  if (httpCode == HTTP_CODE_OK) {
+    payload = http.getString();
+  } else {
+    Serial.printf("HTTP %s fail: %d\n", config.url, httpCode);
+    http.end();
+    return " HTTP ERROR ";
+  }
+  http.end();
+
+  payload.trim();
+  if (payload.indexOf("</ret>") > 0) {
+    payload = payload.substring(payload.indexOf("<ret>") + 5, payload.indexOf("</ret>"));
+  }
+  if (payload.length() >= 2 && payload.startsWith("\"") && payload.endsWith("\"")) {
+    payload = payload.substring(1, payload.length() - 1);
+  }
+  // UTF-8 Gradzeichen in das Sonderzeichen '$' des Fonts umsetzen
+  payload.replace("\xC2\xB0", "$");
+
+  Serial.println("getState payload = " + payload);
+  return payload;
+}
+
+// ---------------------------------------------------------------------------
+// WLAN-Überwachung
+// ---------------------------------------------------------------------------
+
+void checkWifi() {
+  static unsigned long disconnectedSince = 0;
+  if (WiFi.status() == WL_CONNECTED) {
+    disconnectedSince = 0;
+    return;
+  }
+  if (disconnectedSince == 0) {
+    disconnectedSince = millis();
+    Serial.println(F("WiFi connection lost"));
+  } else if (millis() - disconnectedSince > 5UL * 60UL * 1000UL) {
+    Serial.println(F("WiFi lost for 5 minutes, restarting"));
+    ESP.restart();
+  }
+}
+
+String uptimeString() {
+  unsigned long s = millis() / 1000;
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%lud %02lu:%02lu:%02lu", s / 86400, (s / 3600) % 24, (s / 60) % 60, s % 60);
+  return String(buf);
+}
