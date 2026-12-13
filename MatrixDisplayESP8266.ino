@@ -91,7 +91,14 @@ void setup() {
   }
   if (!loadSysConfig()) {
     Serial.println(F("Failed to load config"));
-    startWifiManager = true;
+    if (WiFi.SSID().length() == 0) {
+      // keine WLAN-Zugangsdaten: Konfigurationsportal öffnen
+      startWifiManager = true;
+    } else {
+      // WLAN bekannt: mit Standardwerten starten, Einstellungen per Webinterface
+      Serial.println(F("Using default config, configure via web interface"));
+      saveSysConfig();
+    }
   } else {
     Serial.println(F("Config loaded"));
   }
@@ -100,8 +107,9 @@ void setup() {
     startWifiManager = true;
   }
 
-  hostName = "DotMatrix-" + String(ESP.getChipId(), HEX);
-  hostName.toUpperCase();
+  String chipId = String(ESP.getChipId(), HEX);
+  chipId.toUpperCase();
+  hostName = "DotMatrix-" + chipId;
 
   initBrightness();
 
